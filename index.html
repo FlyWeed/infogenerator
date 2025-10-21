@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CSV Single-Row Viewer • Copy on Click</title>
+<style>
+  :root{
+    --bg:#f6f7fb; --card:#fff; --line:#e5e7eb; --muted:#6b7280; --text:#0f172a;
+    --btn:#0ea5e9; --btnh:#0284c7;
+  }
+  *{box-sizing:border-box}
+  body{font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
+       background:var(--bg); color:var(--text); margin:24px}
+  h2{margin:0 0 10px}
+  .topbar{display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px}
+  input[type=file], select{padding:6px 10px; border:1px solid var(--line); border-radius:10px; background:#fff}
+  .hint{color:var(--muted); font-size:13px}
+  .error{display:none; border:1px solid #ef4444; color:#7f1d1d; background:#fee2e2;
+         padding:10px 12px; border-radius:10px; margin:8px 0}
+  .card{background:var(--card); border:1px solid var(--line); border-radius:18px; padding:22px;
+        box-shadow: 0 12px 30px rgba(15,23,42,.06);}
+  .row{display:flex; flex-direction:column; gap:14px}
+  .kv{display:grid; grid-template-columns:160px 1fr; gap:10px; align-items:start}
+  .k{color:var(--muted)}
+  .v{padding:8px 10px; background:#f8fafc; border-radius:10px; cursor:pointer; border:1px solid #eef2f7}
+  .v.copied{outline:2px solid rgba(22,163,74,.35); background:#ecfdf5}
+  .controls{display:flex; flex-wrap:wrap; gap:10px; margin-top:16px}
+  .btn{background:var(--btn); color:#fff; border:none; padding:10px 14px; border-radius:12px; cursor:pointer}
+  .btn:disabled{opacity:.5; cursor:not-allowed}
+  .btn:hover{background:var(--btnh)}
+  .ghost{background:#fff; color:var(--text); border:1px solid var(--line)}
+  .counter{margin-left:auto; color:var(--muted)}
+  .jump{display:flex; align-items:center; gap:8px}
+  .jump input{width:100px; padding:8px 10px; border:1px solid var(--line); border-radius:10px}
+  .bar{display:flex; gap:10px; align-items:center; margin-top:12px}
+  .sep{width:1px; height:20px; background:var(--line)}
+  small{color:var(--muted)}
+</style>
+</head>
+<body>
+
+<h2>📋 CSV 单行浏览器（点击值即可复制）</h2>
+<div class="topbar">
+  <input type="file" id="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" />
+  <span class="hint">支持逗号 / Tab / 分号 / 竖线；UTF-8 推荐</span>
+</div>
+
+<div class="bar">
+  <label>分隔符：
+    <select id="delim">
+      <option value="auto" selected>自动</option>
+      <option value=",">逗号 ,</option>
+      <option value="\t">Tab</option>
+      <option value=";">分号 ;</option>
+      <option value="|">竖线 |</option>
+    </select>
+  </label>
+  <div id="detected" class="hint"></div>
+</div>
+
+<div id="err" class="error"></div>
+
+<div class="card" id="card" style="display:none">
+  <div class="row" id="rows"></div>
+  <div class="controls">
+    <button class="btn ghost" id="prev">上一条</button>
+    <button class="btn" id="next">下一条</button>
+    <button class="btn" id="rand">随机一条</button>
+    <span class="sep"></span>
+    <div class="jump">
+      <label>跳到行号</label>
+      <input id="goto" type="number" min="1" value="1" />
+      <button class="btn ghost" id="go">Go</button>
+    </div>
+    <div class="counter" id="counter"></div>
+  </div>
+  <small>点击任意灰框中的内容即可复制。</small>
+</div>
+
+<script>
+/* ====== State ====== */
+let rawText = '';
+let dataRows = []; // array of arrays
+let headers = [];  // raw headers
+let cols = {};     // name -> index
+let current = 0;
+
+/* ====== Helpers ====== */
+const $ = (s)=>document.querySelector(s);
+const errBox = $('#err'), card = $('#card'), rowsWrap = $('#rows'), counter = $('#counter');
+
+function showErr(msg){ errBox.textContent = msg; errBox.style.display='block'; card.style.display='none'; }
+function hideErr(){ errBox.textContent=''; errBox.style.display='none'; }
+
+function stripBOM(s){ return s.charCodeAt(0)===0xFEFF ? s.slice(1) : s; }
+function escapeHtml(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function unescapeHtml(s){ const div=document.createElement('div'); div.innerHTML=s; return div.textContent||div.innerText||''; }
+function firstCommaPart(s){ if(!s) return ''; const i=s.indexOf(','); return i===-1?s.trim():s.slice(0,i).trim(); }
+
+// 若 first/last 缺失，从 full_name 尝试拆分（最后一个词作为 last，其余为 first）
+function deriveFirstLast(full){
+  if(!full) return {first:'', last:''};
+  const parts = full.trim().split(/\s+/);
+  if (parts.length === 1) return {first: parts[0], last: ''};
+  const last = parts.pop();
+  return {first: parts.join(' '), last};
+}
+
+function detectDelimiter(line){
+  const cand=[['\t','Tab'],[',',','],[';',';'],['|','|']];
+  const counts = cand.map(([d]) => (line.match(new RegExp(d==='|'?'\\|':d,'g'))||[]).length);
+  const maxI = counts.indexOf(Math.max(...counts)); 
+  return {d:cand[maxI][0], label:cand[maxI][1]};
+}
+
+function parseDelimited(text, delim){
+  const out=[], len=text.length; let row=[], cell='', i=0, inQ=false;
+  while(i<len){
+    const ch=text[i];
+    if(inQ){
+      if(ch=='"'){
+        if(text[i+1]=='"'){ cell+='"'; i+=2; continue; }
+        inQ=false; i++; continue;
+      }
+      cell+=ch; i++; continue;
+    }else{
+      if(ch=='"'){ inQ=true; i++; continue; }
+      if(ch==delim){ row.push(cell); cell=''; i++; continue; }
+      if(ch=='\r'){ i++; continue; }
+      if(ch=='\n'){ row.push(cell); out.push(row); row=[]; cell=''; i++; continue; }
+      cell+=ch; i++; continue;
+    }
+  }
+  if(cell.length>0 || row.length>0){ row.push(cell); out.push(row); }
+  return out.filter(r => r.length && r.some(x => (x||'').trim() !== ''));
+}
+
+function normalizeHeader(h){ return h.replace(/[\u200B-\u200D\uFEFF\u00A0]/g,'').trim().toLowerCase(); }
+function buildIndex(headersRaw){
+  const lc=headersRaw.map(normalizeHeader);
+  const idx=(k)=>lc.indexOf(normalizeHeader(k));
+  return {
+    first: idx('first'),
+    last: idx('last'),
+    full_name: idx('full_name'),
+    gender: idx('gender'),
+    dob: idx('dob'),
+    email: idx('email'),
+    phone: idx('phone'),
+    address: idx('address'),
+    street: idx('street'),
+  };
+}
+
+/* ====== Rendering ====== */
+function renderRow(i){
+  if(i<0 || i>=dataRows.length) return;
+  current=i; rowsWrap.innerHTML='';
+
+  const r = dataRows[i];
+  const get = (ci)=> (ci!==-1 ? (r[ci]||'') : '');
+
+  // 优先使用 first/last；缺失时从 full_name 拆分得到
+  let first = get(cols.first);
+  let last  = get(cols.last);
+  if ((!first || !last) && cols.full_name !== -1) {
+    const {first: f2, last: l2} = deriveFirstLast(get(cols.full_name));
+    first = first || f2;
+    last  = last  || l2;
+  }
+
+  const dob   = get(cols.dob);
+  const email = get(cols.email);
+  const phone = get(cols.phone);
+
+  // Street：优先 Street 列；否则从 address 的第一个逗号前推导
+  let street = '';
+  if (cols.street !== -1) street = get(cols.street).trim();
+  else if (cols.address !== -1) street = firstCommaPart(get(cols.address));
+
+  const fields = [
+    ['First Name 名', first],
+    ['Last Name 姓',  last],
+    ...(dob    ? [['DOB 生日', dob]]       : []),
+    ...(email  ? [['Email 邮箱', email]]   : []),
+    ...(phone  ? [['Phone 电话', phone]]   : []),
+    ...(street ? [['Street 街道', street]] : []),
+  ];
+
+  for(const [k, v] of fields){
+    const row = document.createElement('div'); row.className='kv';
+    row.innerHTML = `<div class="k">${escapeHtml(k)}</div>
+                     <div class="v" data-val="${escapeHtml(v)}">${escapeHtml(v || '—')}</div>`;
+    rowsWrap.appendChild(row);
+  }
+
+  // 点击复制该值
+  rowsWrap.onclick = async (ev)=>{
+    const el = ev.target.closest('.v'); if(!el) return;
+    const text = unescapeHtml(el.getAttribute('data-val')||'');
+    try{
+      await navigator.clipboard.writeText(text);
+      el.classList.add('copied');
+      setTimeout(()=>el.classList.remove('copied'),650);
+    }catch{
+      const sel=window.getSelection(), range=document.createRange();
+      range.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(range);
+      document.execCommand('copy'); sel.removeAllRanges();
+      el.classList.add('copied'); setTimeout(()=>el.classList.remove('copied'),650);
+    }
+  };
+
+  counter.textContent = `第 ${i+1} / ${dataRows.length} 行`;
+  card.style.display='block';
+}
+
+/* ====== Events ====== */
+document.getElementById('file').addEventListener('change', e=>{
+  const f=e.target.files?.[0]; if(!f) return; hideErr();
+  const reader = new FileReader();
+  reader.onload = ev => {
+    rawText = stripBOM(String(ev.target.result||''));
+    renderWithDelimiter();
+  };
+  reader.onerror = ()=>showErr('读取文件失败');
+  reader.readAsText(f, 'utf-8');
+});
+
+document.getElementById('delim').addEventListener('change', ()=>{ if(rawText) renderWithDelimiter(); });
+
+function renderWithDelimiter(){
+  const firstLine = (rawText.split(/\r?\n/)[0]||'');
+  let delim = document.getElementById('delim').value;
+  if (delim==='auto') {
+    const det = detectDelimiter(firstLine);
+    delim = det.d;
+    document.getElementById('detected').textContent = `自动识别：${det.label}`;
+  } else {
+    document.getElementById('detected').textContent = `分隔符：${delim === '\t' ? 'Tab' : delim}`;
+  }
+
+  const rows = parseDelimited(rawText, delim);
+  if(rows.length<2){ showErr('文件为空或没有数据行'); return; }
+
+  headers = rows[0];
+  cols = buildIndex(headers);
+  dataRows = rows.slice(1);
+
+  if (cols.first===-1 && cols.full_name===-1) {
+    showErr('找不到 "first" 或 "full_name" 表头。当前表头：' + headers.join(' | '));
+    return;
+  }
+  renderRow(0);
+}
+
+document.getElementById('prev').onclick = ()=> { if(current>0) renderRow(current-1); };
+document.getElementById('next').onclick = ()=> { if(current < dataRows.length-1) renderRow(current+1); };
+document.getElementById('rand').onclick = ()=> { if(dataRows.length) renderRow(Math.floor(Math.random()*dataRows.length)); };
+document.getElementById('go').onclick   = ()=>{
+  const n = parseInt(document.getElementById('goto').value,10);
+  if(!isNaN(n) && n>=1 && n<=dataRows.length) renderRow(n-1);
+};
+</script>
+</body>
+</html>
